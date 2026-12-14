@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>NOC Night Shift Handover Console</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+    h1, h2 { margin: 0 0 12px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 24px; }
+    .card { background: #1e293b; padding: 14px; border-radius: 8px; border: 1px solid #334155; }
+    .card .val { font-size: 1.5rem; font-weight: 700; color: #38bdf8; margin-top: 4px; }
+    .section { background: #1e293b; padding: 16px; border-radius: 8px; border: 1px solid #334155; margin-bottom: 24px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #334155; }
+    th { color: #94a3b8; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
+    .unplanned { background: #7f1d1d; color: #fecaca; }
+    .planned { background: #1e3a8a; color: #bfdbfe; }
+    .legend { display: flex; gap: 16px; font-size: 0.85rem; margin-bottom: 10px; }
+    .dot { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+    canvas { width: 100%; height: 480px; background: #020617; border-radius: 4px; display: block; }
+    select { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 5px 8px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>NOC Night Shift Handover <span id="ref" style="font-size:0.9rem;color:#38bdf8;"></span></h1>
+  <div class="cards" id="cards"></div>
+
+  <div class="section">
+    <h2>1. Cell Availability Heatmap (480 Cells &times; 576 Intervals)</h2>
+    <div class="legend">
+      <span><span class="dot" style="background:#22c55e;"></span>Up (avail_sec &gt; 0)</span>
+      <span><span class="dot" style="background:#ef4444;"></span>Down (avail_sec = 0)</span>
+      <span><span class="dot" style="background:#64748b;"></span>Missing / Decommissioned</span>
+    </div>
+    <canvas id="map" width="576" height="480"></canvas>
+  </div>
+
+  <div class="section">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h2>2. Site Outage Incidents</h2>
+      <select id="filter" onchange="renderIncidents()">
+        <option value="all">All Incidents</option>
+        <option value="unplanned">Unplanned Only</option>
+        <option value="planned">Planned Only</option>
+      </select>
+    </div>
+    <table>
+      <thead><tr><th>Site</th><th>Vendor</th><th>Cluster</th><th>Cells</th><th>Start (UTC)</th><th>End (UTC)</th><th>Duration</th><th>Status</th><th>Ticket</th></tr></thead>
+      <tbody id="inc-body"></tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>3. Sleeping Cell Suspects (Healthy Availability, Zero Busy-Hour Traffic on Day 2)</h2>
+    <table>
+      <thead><tr><th>Cell ID</th><th>Site</th><th>Vendor</th><th>Cluster</th><th>Day 1 Busy Traffic</th><th>Day 2 Busy Traffic</th><th>Day 2 Avail</th></tr></thead>
+      <tbody id="sleep-body"></tbody>
+    </table>
+  </div>
+
+  <script>
+    let DATA = null;
+
+    async function load() {
+      const res = await fetch('/api/summary');
+      DATA = await res.json();
+      document.getElementById('ref').textContent = `(${DATA.handover_ref})`;
+
+      const m = DATA.metrics;
+      const items = [
+        ['Total Traffic', `${m.total_traffic_gb} GB`],
+        ['Avg PRB Util', `${m.avg_prb_util_pct}%`],
+        ['Unplanned Incidents', m.unplanned_incidents],
+        ['Planned Incidents', m.planned_incidents],
+        ['Sleeping Suspects', m.sleeping_cells_count],
+        ['Pipeline Speed', `${Math.round(m.rows_per_sec).toLocaleString()} rows/s`],
+      ];
+      document.getElementById('cards').innerHTML = items.map(([k, v]) =>
+        `<div class="card"><div style="color:#94a3b8;font-size:0.85rem;">${k}</div><div class="val">${v}</div></div>`
+      ).join('');
+
+      drawHeatmap();
+      renderIncidents();
+      renderSleeping();
+    }
+
+    function drawHeatmap() {
+      const canvas = document.getElementById('map');
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(0, 0, 576, 480);
+
+      const startMs = Date.parse('2026-12-07T00:00:00Z');
+      const cellIds = Object.keys(DATA.heatmap).sort();
+      cellIds.forEach((cid, rowIdx) => {
+        const tl = DATA.heatmap[cid].timeline;
+        for (const [ts, state] of Object.entries(tl)) {
+          const colIdx = Math.floor((Date.parse(ts) - startMs) / 300000);
+          if (colIdx >= 0 && colIdx < 576) {
+            ctx.fillStyle = state === 'down' ? '#ef4444' : state === 'up' ? '#22c55e' : '#64748b';
+            ctx.fillRect(colIdx, rowIdx, 1, 1);
+          }
+        }
+      });
+    }
+
+    function renderIncidents() {
+      const f = document.getElementById('filter').value;
+      const rows = DATA.incidents.filter(i => f === 'all' || i.type === f);
+      document.getElementById('inc-body').innerHTML = rows.map(i => `
+        <tr>
+          <td><strong>${i.site_id}</strong></td>
+          <td>${i.vendor}</td>
+          <td>${i.cluster}</td>
+          <td>${i.cells.join(', ')}</td>
+          <td>${i.start_utc}</td>
+          <td>${i.end_utc}</td>
+          <td>${i.duration_min} min</td>
+          <td><span class="badge ${i.type}">${i.type.toUpperCase()}</span></td>
+          <td>${i.ticket || '-'}</td>
+        </tr>
+      `).join('');
+    }
+
+    function renderSleeping() {
+      document.getElementById('sleep-body').innerHTML = DATA.sleeping_suspects.map(s => `
+        <tr>
+          <td><strong>${s.cell_id}</strong></td>
+          <td>${s.site_id}</td>
+          <td>${s.vendor}</td>
+          <td>${s.cluster}</td>
+          <td>${s.day1_busy_gb} GB</td>
+          <td style="color:#f87171;font-weight:700;">${s.day2_busy_gb} GB</td>
+          <td>${s.day2_avail_sec}s (100%)</td>
+        </tr>
+      `).join('');
+    }
+
+    load();
+  </script>
+</body>
+</html>
